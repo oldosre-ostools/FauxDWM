@@ -58,7 +58,7 @@ if(NOT WIN32)
   message(FATAL_ERROR "fauxdwm builds on Windows (fauxdwm.exe) and Linux/X11 (fauxwm).")
 endif()
 
-add_executable(fauxdwm WIN32 fauxdwm.cpp fxcore.h fxthemes.h fxmetacity.h fxmsstyles.h fxgpu.h fxd3d.h)
+add_executable(fauxdwm WIN32 fauxdwm.cpp fxcore.h fxthemes.h fxmetacity.h fxmsstyles.h fxgpu.h fxfit.h fxd3d.h)
 
 # vendored WinRT headers (Windows.Graphics.Capture); MSVC users with a recent SDK can ignore them
 target_include_directories(fauxdwm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/winrt)

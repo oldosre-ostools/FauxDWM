@@ -79,6 +79,8 @@ Add these after `fauxdwm.exe` if you need them:
 - `--engine flat` (or `xfwm4`, `metacity`, `openbox`, `msstyles`): force a particular kind of style.
 - `--no-gpu`: don't use the graphics card for the Aero style.
 - `--no-blur`: turn off the glass blur.
+- `--no-shield`: let the real desktop show through wherever the Aero style paints nothing (the old behaviour). Try it if the
+  desktop picture or icons look wrong; the original borders may then flash when windows move, open or close.
 - `--no-mirror`: only draw borders, don't redraw the desktop.
 
 ## Freeze watchdog

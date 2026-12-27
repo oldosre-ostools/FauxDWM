@@ -1,3 +1,17 @@
+# Windows (Aero / GPU): the original borders no longer flash
+
+Two things let a window's own border show for a moment:
+
+- The compositor's picture was transparent wherever it painted nothing, so the real desktop showed through, along with any
+  window that had moved, opened, closed or started to animate since the last frame. An opaque mirror window (the one the
+  software path uses) now stays up beneath the picture. It shows the desktop, and the windows that cannot be captured. A new
+  themed window appears once its content has been captured (or as it is, natively, after 0.7 s). `--no-shield` turns this off.
+- Until the capture of a resized window arrived, the old one was cropped in proportion to the new size, which let a strip of
+  the native title bar into the content. The crop now stays where the border was (`fxfit.h`, checked by `h/fittest.cpp`).
+
+Always-on-top windows are also covered again sooner (within 60 ms instead of up to 500), and the layers are raised from the top down.
+Not yet tried on a real Windows desktop.
+
 # Linux (X11): crash when the screen size changes
 
 fauxwm called `XRRUpdateConfiguration(NULL)` on a RandR screen-change (or root resize) event; libXrandr dereferences that

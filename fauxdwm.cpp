@@ -290,7 +290,7 @@ struct WinInfo {
 // mode (what was last applied): 0 whole window, 1 cropped, 2 client area, 3 backdrop.
 // retired = unregistered a moment later, so the window it shows never blinks out while DWM is
 // still producing the first frames of the thumbnail that replaced it.
-struct Thumb { HWND src; int kind; HTHUMBNAIL th; IRect dst, srcRect; int mode = -1; SIZE ss{}; DWORD retireAt = 0; };
+struct Thumb { HWND src; int kind; HTHUMBNAIL th; IRect dst, srcRect; int mode = -1; SIZE ss{}; DWORD retireAt = 0, regAt = 0; };
 struct CacheEnt { HICON icon; bool closeEn; DWORD tick; };
 struct Hot { HWND h = nullptr; int part = P_NONE; bool operator!=(const Hot& o) const { return h != o.h || part != o.part; } };
 struct Drag { HWND h = nullptr; int part = P_NONE; POINT start{}; RECT orig{}; bool moved = false, wasMax = false; };
@@ -800,6 +800,19 @@ static std::vector<HWND> g_itemWnds;
 static std::unordered_map<HWND, Image> g_decorImgs;
 static bool g_gpuDirty;
 static DWORD g_lastSync;
+// The shield: with the compositor running, the mirror window stays up directly beneath it, opaque, showing the desktop and
+// whatever the compositor cannot paint. Without it, unpainted parts of the picture showed the real desktop, and with it the
+// native borders of any window that had moved, opened or started to animate since our last frame.
+static bool g_shieldWanted = true, g_shieldUp;
+static std::unordered_map<HWND, int> g_standIn;       // windows the mirror holds in GPU mode: 1 = not painted, 2 = unthemed, or under one that is not painted
+static std::unordered_map<HWND, DWORD> g_wantedAt;    // when a window without content was first wanted
+static void syncThumbs();
+static void setShield(bool up) {
+    if (!g_host) return;
+    g_shieldUp = up;
+    SetLayeredWindowAttributes(g_host, 0, up ? 255 : 1, LWA_ALPHA); // 1, not 0: it has to be composed for its copies to be ready
+}
+static bool refreshShow(bool moved);
 
 static void loadWallpaper(Image& out, int w, int h) {
     out = Image();
@@ -883,6 +896,8 @@ static void stopGpu() {
     g_comp = fxd3d::Compositor();
     if (g_gpuWnd) { DestroyWindow(g_gpuWnd); g_gpuWnd = nullptr; }
     g_gpu = false;
+    g_shieldUp = false; g_standIn.clear(); g_wantedAt.clear();
+    if (g_host) SetLayeredWindowAttributes(g_host, 0, 255, LWA_ALPHA);
     g_items.clear(); g_itemWnds.clear(); g_decorImgs.clear();
 }
 
@@ -920,6 +935,8 @@ static void updateGpuMode() {
     if (!ok) {
         g_gpuErr = g_comp.err;
         stopGpu();
+        if (g_host) ShowWindow(g_host, SW_SHOWNOACTIVATE);
+        if (g_backdrop) ShowWindow(g_backdrop, SW_SHOWNOACTIVATE);
         static bool told;
         if (!told) {
             told = true;
@@ -935,7 +952,11 @@ static void updateGpuMode() {
     g_comp.setWallpaper(wp);
     ShowWindow(g_gpuWnd, SW_SHOWNOACTIVATE);
     SetWindowPos(g_overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); // input layer above the picture
-    if (g_host) ShowWindow(g_host, SW_HIDE);
+    if (g_host && g_shieldWanted) {
+        setShield(false); // refreshShow() raises it once the desktop's copy is ready
+        ShowWindow(g_host, SW_SHOWNOACTIVATE);
+        SetWindowPos(g_host, g_gpuWnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    } else if (g_host) ShowWindow(g_host, SW_HIDE);
     if (g_backdrop) ShowWindow(g_backdrop, SW_HIDE);
     destroyGlass();
     g_renderValid = g_inputValid = false;
@@ -980,8 +1001,61 @@ static void renderGpu() {
     }
     g_items = std::move(items);
     g_itemWnds = std::move(hs);
+    refreshShow(true);
     g_comp.render(g_items);
     g_gpuDirty = false;
+}
+
+// Decide for every window of the scene whether it is painted, left out for now, or shown by the mirror underneath, and keep
+// the mirror's copies and the shield in step. Returns true when the picture has to be drawn again.
+static bool refreshShow(bool moved) {
+    const DWORD now = GetTickCount();
+    const bool can = g_host && g_shieldWanted;
+    std::vector<ShowIn> st(g_items.size());
+    std::unordered_map<HWND, int> need;
+    std::unordered_map<HWND, DWORD> since;
+    for (size_t i = 0; i < g_items.size(); i++) {
+        const GpuItem& it = g_items[i];
+        ShowIn& s = st[i];
+        s.have = g_comp.haveContent(it.h); s.failed = g_comp.captureFailed(it.h); s.themed = it.themed;
+        const WinInfo* w = nullptr;
+        for (const WinInfo& x : g_wins) if (x.h == it.h) { w = &x; break; }
+        s.ghost = w && !w->occluder && (double)it.fr.w() * it.fr.h() > 0.25 * g_cw * g_ch;
+        // Unthemed windows (the desktop and the taskbar among them) keep a copy even while they are painted: a capture can
+        // have translucent parts, and where nothing is painted behind those the window itself used to show through.
+        if (can && !it.themed && !s.ghost) need.emplace(it.h, 2);
+        if (s.have) continue;
+        auto o = g_wantedAt.find(it.h);
+        const DWORD t0 = o != g_wantedAt.end() ? o->second : now;
+        since[it.h] = t0; s.age = now - t0;
+        if (!can || !needsStandIn(s)) continue;
+        need[it.h] = 1;
+        // it may be translucent or have round corners: what lies under it has to be in the mirror as well
+        for (size_t k = 0; k < i; k++) if (!isect(g_items[k].fr, it.fr).empty()) need.emplace(g_items[k].h, 2);
+    }
+    g_wantedAt.swap(since);
+    if (can && (moved || need != g_standIn)) { g_standIn.swap(need); syncThumbs(); }
+
+    // The shield needs the desktop's own copy, and one of every window that only the mirror can show.
+    const HWND shell = GetShellWindow();
+    bool desk = false, missing = false;
+    for (const Thumb& t : g_thumbs) {
+        const DWORD age = now - t.regAt;
+        if (t.src == shell && t.th && t.mode >= 0 && age >= 150) desk = true;
+        for (size_t i = 0; i < g_items.size(); i++) {
+            if (g_items[i].h != t.src || st[i].have) continue;
+            if (t.th) st[i].standIn = (int)std::min<DWORD>(age, 100000);
+            else if (age >= 300 && IsWindow(t.src)) missing = true;
+        }
+    }
+    const bool up = can && shell && desk && !missing;
+    bool changed = false;
+    if (can && up != g_shieldUp) { setShield(up); changed = true; }
+    for (size_t i = 0; i < g_items.size(); i++) {
+        const bool skip = decideShow(st[i], up) == SHOW_WAIT;
+        if (skip != g_items[i].skip) { g_items[i].skip = skip; changed = true; }
+    }
+    return changed;
 }
 
 // Which windows keep producing frames: every captured frame costs a full redraw, so an animating window is expensive.
@@ -1015,6 +1089,7 @@ static void gpuTick() {
     bool ch = g_comp.poll();
     DWORD now = GetTickCount();
     if (now - g_lastSync > 1000) { g_lastSync = now; g_comp.syncCaptures(g_itemWnds); }
+    if (refreshShow(false)) ch = true;
     if (ch || g_gpuDirty) {
         if (!fxwatch::wantedSince.load()) fxwatch::wantedSince.store(GetTickCount64());
         if (g_comp.ok) {
@@ -1090,10 +1165,15 @@ static void syncThumbs() {
     struct Want { HWND h; int kind; const WinInfo* w; };
     std::vector<Want> wants;
     for (auto it = g_wins.rbegin(); it != g_wins.rend(); ++it) {
+        if (g_gpu) { // only what the compositor cannot paint; kind 3 = the whole window, native frame and all
+            auto s = g_standIn.find(it->h);
+            if (s == g_standIn.end()) continue;
+            if (s->second == 1) { wants.push_back(Want{it->h, it->decorated ? 3 : 0, &*it}); continue; }
+        }
         bool themed = g_crop && it->decorated;
         // Apps that rely on the system backdrop (Mica) leave parts of their client area transparent;
         // natively DWM fills those. Put an opaque backdrop under every themed window's content.
-        if (themed && g_backdrop) wants.push_back(Want{it->h, 2, &*it});
+        if (themed && g_backdrop && !g_gpu) wants.push_back(Want{it->h, 2, &*it});
         wants.push_back(Want{it->h, themed && !it->clientOnly ? 1 : 0, &*it});
     }
     // Keep the longest bottom run of the new order that already exists, in order, among the current
@@ -1109,7 +1189,7 @@ static void syncThumbs() {
         kept[idx] = 1; next.push_back(g_thumbs[idx]); j = idx + 1;
     }
     for (; k < wants.size(); k++) {
-        Thumb t{}; t.src = wants[k].h; t.kind = wants[k].kind; t.mode = -1;
+        Thumb t{}; t.src = wants[k].h; t.kind = wants[k].kind; t.mode = -1; t.regAt = GetTickCount();
         if (FAILED(DwmRegisterThumbnail(g_host, t.kind == 2 ? g_backdrop : t.src, &t.th))) t.th = nullptr;
         next.push_back(t);
     }
@@ -1189,7 +1269,7 @@ static void syncThumbs() {
         HWND src = g_thumbs[i].src;
         // Only hold on to what is still on screen: the copy of a window that has gone away would be
         // a ghost of its last content, not a stand-in for anything.
-        if (g_thumbs[i].kind != 2 && IsWindow(src) && IsWindowVisible(src) && g_retiring.size() < 16) {
+        if (g_thumbs[i].kind != 2 && IsWindow(src) && IsWindowVisible(src) && !IsIconic(src) && g_retiring.size() < 16) {
             Thumb t = g_thumbs[i];
             t.retireAt = now + 120;
             g_retiring.push_back(t);
@@ -1220,7 +1300,7 @@ static void scan() {
     HWND fg = GetForegroundWindow();
     fxwatch::at("scan: examining windows");
     std::vector<WinInfo> wins;
-    bool seenOurs = false, aboveUs = false;
+    bool seenOurs = false, aboveUs = false, themedAbove = false;
     for (HWND h : all) {
         if (h == g_overlay || h == g_host) { seenOurs = true; continue; }
         if (h == g_backdrop) continue;
@@ -1234,7 +1314,8 @@ static void scan() {
         WinInfo w; w.h = h;
         RECT wr, fr, inner{};
         if (!GetWindowRect(h, &wr) || IsRectEmpty(&wr)) continue;
-        if (!seenOurs) aboveUs = true;
+        const bool above = !seenOurs;
+        if (above) aboveUs = true;
         if (FAILED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &fr, sizeof fr)) || IsRectEmpty(&fr)) fr = wr;
         w.style = (DWORD)GetWindowLongPtrW(h, GWL_STYLE);
         w.ex = (DWORD)GetWindowLongPtrW(h, GWL_EXSTYLE);
@@ -1295,6 +1376,7 @@ static void scan() {
         for (RECT* r : {&wr, &fr, &inner}) OffsetRect(r, -g_ox, -g_oy);
         w.wr = toI(wr); w.fr = toI(fr); w.in.inner = toI(inner);
         if (w.decorated) {
+            if (above) themedAbove = true;
             wchar_t buf[512];
             int n = InternalGetWindowText(h, buf, 512);
             w.in.title.assign(buf, n > 0 ? n : 0);
@@ -1318,11 +1400,17 @@ static void scan() {
     }
     if (!g_gpu) { updateGlass(); reapThumbs(); }
     DWORD now = GetTickCount();
-    if (aboveUs && now - g_lastRaise > 250) { // stay above other topmost windows
+    // Stay above other topmost windows. One with a frame of ours shows its native border until then, so that is quicker; the
+    // limit keeps us from fighting a window that insists on being on top.
+    const DWORD gap = themedAbove ? 60 : 250;
+    if (aboveUs && now - g_lastRaise <= gap) SetTimer(g_overlay, 4, gap - (now - g_lastRaise) + 1, nullptr);
+    else if (aboveUs) {
         g_lastRaise = now;
-        if (g_host && !g_gpu) SetWindowPos(g_host, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        if (g_gpuWnd) SetWindowPos(g_gpuWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        SetWindowPos(g_overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        // from the top down, so that no lower layer ever covers a higher one in between
+        const UINT fl = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        SetWindowPos(g_overlay, HWND_TOPMOST, 0, 0, 0, 0, fl);
+        if (g_gpuWnd) SetWindowPos(g_gpuWnd, g_overlay, 0, 0, 0, 0, fl);
+        if (g_host && (!g_gpu || g_shieldWanted)) SetWindowPos(g_host, g_gpuWnd ? g_gpuWnd : g_overlay, 0, 0, 0, 0, fl);
         // the glass has to stay directly between the mirror and the frames
         for (const GlassPane& p : g_panes) SetWindowPos(p.h, g_overlay, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
@@ -1561,6 +1649,10 @@ static void dumpDebug() {
     fprintf(f, "gpu: wanted=%d running=%d contentOpaque=%d\r\n", g_gpuWanted, g_gpu, g_contentOpaque);
     if (!g_gpuErr.empty()) fprintf(f, "gpu error: %s\r\n", g_gpuErr.c_str());
     if (g_gpu) fputs(g_comp.describe().c_str(), f);
+    if (g_gpu) {
+        fprintf(f, "shield: wanted=%d up=%d desktop=%p mirror copies=%zu\r\n", g_shieldWanted, g_shieldUp, (void*)GetShellWindow(), g_thumbs.size());
+        for (const GpuItem& i : g_items) if (!g_comp.haveContent(i.h)) fprintf(f, "  not painted: %p %s\r\n", (void*)i.h, i.skip ? "left out" : "shown by the mirror");
+    }
     fprintf(f, "\r\n");
     if (fxprof::on && !fxprof::lastReport.empty()) fprintf(f, "%s\r\n", fxprof::lastReport.c_str());
     auto R = [&](const char* n, const IRect& r) { fprintf(f, "  %-10s %6d %6d %6d %6d  (%d x %d)\r\n", n, r.l, r.t, r.r, r.b, r.w(), r.h()); };
@@ -1622,6 +1714,7 @@ static LRESULT CALLBACK overlayProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             scan();
         } else if (wp == 2) reapThumbs();
         else if (wp == 3) gpuTick();
+        else if (wp == 4) { KillTimer(h, 4); scan(); }
         return 0;
     case WM_MOUSEMOVE: {
         if (!g_tracking) {
@@ -1717,6 +1810,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         else if (!lstrcmpiW(argv[i], L"--no-crop")) g_crop = false;
         else if (!lstrcmpiW(argv[i], L"--no-blur")) g_blur = false;
         else if (!lstrcmpiW(argv[i], L"--no-gpu")) g_gpuWanted = false;
+        else if (!lstrcmpiW(argv[i], L"--no-shield")) g_shieldWanted = false;
         else if (!lstrcmpiW(argv[i], L"--profile")) fxprof::on = true;
         else if (!lstrcmpiW(argv[i], L"--watchdog") && i + 1 < argc) wdSeconds = _wtoi(argv[++i]);
         else if (!lstrcmpiW(argv[i], L"--watchdog-action") && i + 1 < argc) { ++i; wdAction = !lstrcmpiW(argv[i], L"none") ? 0 : !lstrcmpiW(argv[i], L"exit") ? 2 : 1; }

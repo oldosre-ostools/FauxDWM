@@ -21,6 +21,7 @@
 #include <dxgi1_2.h>
 #include <dcomp.h>
 #include <d3dcompiler.h>
+#include "fxfit.h"
 #include "fxprof.h"
 #include "fxwatch.h"
 #include <windows.graphics.capture.h>
@@ -386,6 +387,7 @@ struct Cap {
     bool failed = false; HRESULT hr = S_OK; DWORD failTick = 0, retryMs = 2000;
     unsigned frames = 0;
     bool seen = false;
+    CaptureFit fit;
 };
 struct DecorTex { Com<ID3D11Texture2D> tex; Com<ID3D11ShaderResourceView> srv; int w = 0, h = 0; uint64_t key = ~0ull; bool seen = false; };
 // GPU timestamps for the built-in profiler (fxprof.h). A ring of small query sets: marks are recorded while the frame is
@@ -808,6 +810,7 @@ struct Compositor {
         for (auto& kv : caps) {
             Cap& c = kv.second;
             if (c.failed || !c.pool) continue;
+            if (c.fit.due(GetTickCount())) changed = true;   // see CaptureFit
             Com<IDirect3D11CaptureFrame> last;
             for (int guard = 0; guard < 8; guard++) {
                 Com<IDirect3D11CaptureFrame> f;
@@ -846,6 +849,7 @@ struct Compositor {
         return changed;
     }
 
+    bool captureFailed(HWND h) const { auto it = caps.find(h); return it != caps.end() && it->second.failed; }
     bool haveContent(HWND h) const {
         auto it = caps.find(h);
         return it != caps.end() && it->second.tex && it->second.srv;
@@ -916,7 +920,7 @@ struct Compositor {
         d.key = key;
     }
 
-    void fillCB(CBFrame& cb, const GpuItem& it, const Cap* cap, bool plain, const IRect& blurR, double scale) {
+    void fillCB(CBFrame& cb, const GpuItem& it, Cap* cap, bool plain, const IRect& blurR, double scale) {
         memset(&cb, 0, sizeof cb);
         const GpuFrame& f = it.frame;
         IRect outer = plain ? it.fr : f.outer, hole = plain ? it.fr : f.hole;
@@ -926,8 +930,10 @@ struct Compositor {
         if (plain) setv(cb.src, 0, 0, tw, th);
         else {
             // the capture's top-left is the window's visible top-left; the hole is a piece of it
-            float kx = it.fr.w() > 0 ? tw / (float)it.fr.w() : 1.0f, ky = it.fr.h() > 0 ? th / (float)it.fr.h() : 1.0f;
-            setv(cb.src, (hole.l - it.fr.l) * kx, (hole.t - it.fr.t) * ky, (hole.r - it.fr.l) * kx, (hole.b - it.fr.t) * ky);
+            const int ins[4] = {hole.l - it.fr.l, hole.t - it.fr.t, it.fr.r - hole.r, it.fr.b - hole.b};
+            CaptureFit::Src s{0, 0, tw, th};
+            if (cap) s = cap->fit.map(cap->tw, cap->th, it.fr.w(), it.fr.h(), ins, GetTickCount());
+            setv(cb.src, s.l, s.t, s.r, s.b);
         }
         auto d = decors.find(it.h);
         float dw = d != decors.end() ? (float)d->second.w : 1.0f, dh = d != decors.end() ? (float)d->second.h : 1.0f;
@@ -1025,7 +1031,7 @@ struct Compositor {
                 drawQuad(cb, dummySrv.get(), nullptr, nullptr);
                 continue;
             }
-            const Cap& cap = ci->second;
+            Cap& cap = ci->second;
             IRect br;
             bool glass = it.themed && it.frame.glass;
             if (glass) {
