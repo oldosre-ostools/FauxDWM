@@ -10,7 +10,6 @@ Two things let a window's own border show for a moment:
   the native title bar into the content. The crop now stays where the border was (`fxfit.h`, checked by `h/fittest.cpp`).
 
 Always-on-top windows are also covered again sooner (within 60 ms instead of up to 500), and the layers are raised from the top down.
-Not yet tried on a real Windows desktop.
 
 # Linux (X11): crash when the screen size changes
 
